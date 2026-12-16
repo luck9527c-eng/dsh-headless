@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run `dsh --profile headless` safely with desktop model config, UTF-8 stdin, and heartbeat."""
+"""Run `dsh --profile headless` safely with silent watchdog and zero context noise."""
 
 from __future__ import annotations
 
@@ -20,8 +20,9 @@ from typing import Any
 import yaml
 
 DEFAULT_DESKTOP_PATCH = pathlib.Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+DEFAULT_SESSIONS_DIR = pathlib.Path.home() / ".dsh" / "sessions"
 DEFAULT_EFFORT = "max"
-DEFAULT_HEARTBEAT_SECONDS = 30
+DEFAULT_IDLE_TIMEOUT_SECONDS = 600
 PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 APPROVAL_POLICIES = ("ask", "never")
 RECURSION_ENV_VAR = "DSH_HEADLESS_ACTIVE"
@@ -202,11 +203,57 @@ def read_prompt(args: argparse.Namespace) -> str | None:
     raise ValueError("No task provided. Pass --prompt, --prompt-file, or pipe via stdin.")
 
 
+def format_event_summary(obj: dict[str, Any]) -> str | None:
+    """Summarize a single `dsh --json` NDJSON event into a compact status label."""
+    etype = obj.get("type")
+    if etype == "session":
+        sid = obj.get("sessionId")
+        return f"session {sid}" if sid else "session started"
+    if etype == "status":
+        phase = obj.get("phase")
+        turn = obj.get("turn")
+        step = obj.get("step")
+        if phase == "turn_start":
+            return f"turn {turn} started"
+        if phase == "step_start":
+            return f"turn {turn} step {step}"
+        if phase == "step_end":
+            return f"turn {turn} step {step} done"
+        if phase == "turn_end":
+            kind = (obj.get("reason") or {}).get("kind", "done")
+            return f"turn {turn} ended ({kind})"
+        return f"status:{phase}"
+    if etype == "thinking":
+        return "thinking"
+    if etype == "tool_call":
+        tool = obj.get("tool") or "unknown"
+        tool_input = obj.get("input")
+        brief = ""
+        if isinstance(tool_input, dict):
+            for key in ("file_path", "path", "command", "pattern", "query", "url"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    compact = " ".join(val.strip().split())
+                    brief = compact[:57] + "..." if len(compact) > 60 else compact
+                    break
+        return f"tool {tool}({brief})" if brief else f"tool {tool}"
+    if etype == "tool_result":
+        status = obj.get("status") or "done"
+        return f"tool result ({status})"
+    if etype == "text":
+        return "writing output"
+    if etype == "final":
+        kind = (obj.get("reason") or {}).get("kind", "done")
+        return f"final ({kind})"
+    return None
+
+
 def parse_ndjson_summary(stdout_text: str) -> dict[str, Any]:
     """Extract sessionId, final text, and reason from `dsh --json` NDJSON output."""
     events: list[dict[str, Any]] = []
     session_id: str | None = None
     final_text: str | None = None
+    text_chunks: list[str] = []
     reason: Any = None
 
     for line in stdout_text.splitlines():
@@ -222,11 +269,16 @@ def parse_ndjson_summary(stdout_text: str) -> dict[str, Any]:
         events.append(obj)
         if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
             session_id = obj["sessionId"]
+        if obj.get("type") == "text" and isinstance(obj.get("text"), str):
+            text_chunks.append(obj["text"])
         if obj.get("type") == "final":
             if isinstance(obj.get("text"), str):
                 final_text = obj["text"]
             if "reason" in obj:
                 reason = obj["reason"]
+
+    if final_text is None and text_chunks:
+        final_text = "".join(text_chunks)
 
     return {
         "sessionId": session_id,
@@ -236,8 +288,42 @@ def parse_ndjson_summary(stdout_text: str) -> dict[str, Any]:
     }
 
 
+def _find_session_dir(sessions_root: pathlib.Path, session_id: str) -> pathlib.Path | None:
+    """Locate the persisted session directory for `session_id` under `~/.dsh/sessions`."""
+    if not sessions_root.is_dir():
+        return None
+    try:
+        for cwd_dir in sessions_root.iterdir():
+            if not cwd_dir.is_dir():
+                continue
+            candidate = cwd_dir / session_id
+            if candidate.is_dir():
+                return candidate
+    except OSError:
+        return None
+    return None
+
+
+def _session_dir_snapshot(session_dir: pathlib.Path | None) -> tuple[int, int] | None:
+    """Return `(max_mtime_ns, total_bytes)` for files in a dsh session directory."""
+    if session_dir is None or not session_dir.is_dir():
+        return None
+    max_mtime = 0
+    total_size = 0
+    try:
+        for entry in session_dir.iterdir():
+            if entry.is_file():
+                st = entry.stat()
+                if st.st_mtime_ns > max_mtime:
+                    max_mtime = st.st_mtime_ns
+                total_size += st.st_size
+    except OSError:
+        return None
+    return (max_mtime, total_size)
+
+
 def _terminate_process_tree(proc: Any) -> None:
-    """Terminate dsh and any child processes cleanly on interrupt."""
+    """Terminate dsh and any child processes cleanly on watchdog trip or interrupt."""
     if sys.platform == "win32" and getattr(proc, "pid", None):
         subprocess.run(
             ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
@@ -254,16 +340,67 @@ def _terminate_process_tree(proc: Any) -> None:
         proc.wait()
 
 
-def _drain_stream(
+def _drain_stdout(
     pipe: Any,
     chunks: list[str],
     state: dict[str, Any],
     state_lock: threading.Lock,
-    mirror_to: Any = None,
-    stderr_lock: threading.Lock | None = None,
-    count_lines: bool = False,
+    raw_json_passthrough: bool,
+    parse_events: bool,
+    show_progress: bool,
+    start_time: float,
+    stderr_lock: threading.Lock,
 ) -> None:
-    """Read text lines from a subprocess pipe until EOF while updating activity timestamps."""
+    """Read stdout lines, updating internal watchdog state silently unless `--progress`."""
+    if pipe is None:
+        return
+    try:
+        for line in iter(pipe.readline, ""):
+            chunks.append(line)
+            if raw_json_passthrough:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+
+            now = time.monotonic()
+            summary_label: str | None = None
+            sid: str | None = None
+            if parse_events:
+                stripped = line.strip()
+                if stripped:
+                    try:
+                        obj = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        if isinstance(obj.get("sessionId"), str) and obj["sessionId"]:
+                            sid = obj["sessionId"]
+                        summary_label = format_event_summary(obj)
+
+            with state_lock:
+                state["last_activity"] = now
+                if sid:
+                    state["session_id"] = sid
+                if summary_label:
+                    state["last_event"] = summary_label
+
+            if show_progress and summary_label:
+                elapsed = int(now - start_time)
+                with stderr_lock:
+                    sys.stderr.write(f"[dsh-headless] {elapsed}s | {summary_label}\n")
+                    sys.stderr.flush()
+    finally:
+        pipe.close()
+
+
+def _drain_stderr(
+    pipe: Any,
+    chunks: list[str],
+    state: dict[str, Any],
+    state_lock: threading.Lock,
+    mirror_stderr: bool,
+    stderr_lock: threading.Lock,
+) -> None:
+    """Read stderr lines, updating watchdog activity timestamp."""
     if pipe is None:
         return
     try:
@@ -271,16 +408,10 @@ def _drain_stream(
             chunks.append(line)
             with state_lock:
                 state["last_activity"] = time.monotonic()
-                if count_lines and line.strip():
-                    state["stdout_lines"] += 1
-            if mirror_to is not None:
-                if stderr_lock is not None:
-                    with stderr_lock:
-                        mirror_to.write(line)
-                        mirror_to.flush()
-                else:
-                    mirror_to.write(line)
-                    mirror_to.flush()
+            if mirror_stderr:
+                with stderr_lock:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
     finally:
         pipe.close()
 
@@ -290,10 +421,14 @@ def _run_subprocess(
     prompt_text: str | None,
     cwd: str,
     env: dict[str, str],
-    stream_stderr: bool,
-    heartbeat_seconds: int,
-) -> tuple[int, str, str]:
-    """Run dsh without a hard timeout, streaming stderr and emitting periodic heartbeats."""
+    raw_json_passthrough: bool,
+    parse_events: bool,
+    show_progress: bool,
+    mirror_stderr: bool,
+    idle_timeout: int,
+    sessions_dir: pathlib.Path = DEFAULT_SESSIONS_DIR,
+) -> dict[str, Any]:
+    """Run dsh under a silent internal watchdog that alerts only on true inactivity."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if prompt_text is not None else None,
@@ -313,24 +448,34 @@ def _run_subprocess(
     stderr_lock = threading.Lock()
     state: dict[str, Any] = {
         "last_activity": start_time,
-        "stdout_lines": 0,
+        "session_id": None,
+        "last_event": None,
     }
 
     t_out = threading.Thread(
-        target=_drain_stream,
-        args=(proc.stdout, stdout_chunks, state, state_lock, None, None, True),
+        target=_drain_stdout,
+        args=(
+            proc.stdout,
+            stdout_chunks,
+            state,
+            state_lock,
+            raw_json_passthrough,
+            parse_events,
+            show_progress,
+            start_time,
+            stderr_lock,
+        ),
         daemon=True,
     )
     t_err = threading.Thread(
-        target=_drain_stream,
+        target=_drain_stderr,
         args=(
             proc.stderr,
             stderr_chunks,
             state,
             state_lock,
-            sys.stderr if stream_stderr else None,
+            mirror_stderr,
             stderr_lock,
-            False,
         ),
         daemon=True,
     )
@@ -345,47 +490,74 @@ def _run_subprocess(
         except BrokenPipeError:
             pass
 
-    last_heartbeat = start_time
+    cached_session_dir: pathlib.Path | None = None
+    last_snapshot: tuple[int, int] | None = None
+    last_session_poll = start_time
+    stalled = False
+
     try:
         while True:
             try:
-                poll_interval = 1.0 if heartbeat_seconds > 0 else None
+                poll_interval = 1.0 if idle_timeout > 0 else None
                 returncode = proc.wait(timeout=poll_interval)
                 break
             except subprocess.TimeoutExpired:
                 now = time.monotonic()
                 with state_lock:
+                    sid = state["session_id"]
                     idle_for = now - state["last_activity"]
-                    events_seen = state["stdout_lines"]
-                if (
-                    heartbeat_seconds > 0
-                    and (now - last_heartbeat) >= heartbeat_seconds
-                    and idle_for >= heartbeat_seconds
-                ):
-                    elapsed = int(now - start_time)
-                    msg = f"[dsh-headless] heartbeat: running ({elapsed}s elapsed"
-                    if events_seen > 0:
-                        msg += f", {events_seen} output lines"
-                    msg += ")\n"
-                    with stderr_lock:
-                        sys.stderr.write(msg)
-                        sys.stderr.flush()
-                    last_heartbeat = now
+
+                if sid and (now - last_session_poll) >= 5.0:
+                    last_session_poll = now
+                    if cached_session_dir is None:
+                        cached_session_dir = _find_session_dir(sessions_dir, sid)
+                    snap = _session_dir_snapshot(cached_session_dir)
+                    if snap is not None and snap != last_snapshot:
+                        last_snapshot = snap
+                        with state_lock:
+                            state["last_activity"] = now
+                        idle_for = 0.0
+
+                if idle_timeout > 0 and idle_for >= idle_timeout:
+                    stalled = True
+                    _terminate_process_tree(proc)
+                    returncode = 124
+                    break
     except KeyboardInterrupt:
         _terminate_process_tree(proc)
         t_out.join(timeout=2)
         t_err.join(timeout=2)
-        return 130, "".join(stdout_chunks), "".join(stderr_chunks)
+        with state_lock:
+            sid = state["session_id"]
+            last_ev = state["last_event"]
+        return {
+            "returncode": 130,
+            "stdout": "".join(stdout_chunks),
+            "stderr": "".join(stderr_chunks),
+            "stalled": False,
+            "sessionId": sid,
+            "lastEvent": last_ev,
+        }
 
     t_out.join(timeout=2)
     t_err.join(timeout=2)
-    return returncode, "".join(stdout_chunks), "".join(stderr_chunks)
+    with state_lock:
+        sid = state["session_id"]
+        last_ev = state["last_event"]
+    return {
+        "returncode": returncode,
+        "stdout": "".join(stdout_chunks),
+        "stderr": "".join(stderr_chunks),
+        "stalled": stalled,
+        "sessionId": sid,
+        "lastEvent": last_ev,
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """Create CLI argument parser."""
     parser = argparse.ArgumentParser(
-        description="Invoke `dsh --profile headless` safely with optional desktop model config."
+        description="Invoke `dsh --profile headless` with a silent internal watchdog."
     )
     parser.add_argument("--prompt", help="Task prompt text (piped to dsh stdin safely).")
     parser.add_argument("--prompt-file", help="Path to a UTF-8 file containing the task prompt.")
@@ -397,11 +569,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Additional directory passed via --add-dir (repeatable).",
     )
     parser.add_argument("--session-id", help="Resume an existing dsh session id.")
-    parser.add_argument("--json", action="store_true", help="Pass --json to dsh for NDJSON output.")
+    parser.add_argument("--json", action="store_true", help="Emit raw NDJSON event stream to stdout.")
     parser.add_argument(
         "--summary-json",
         action="store_true",
-        help="Implies --json; emits compact JSON with extracted sessionId and finalText.",
+        help="Emit compact JSON with extracted sessionId and finalText.",
     )
     parser.add_argument(
         "--permission-mode",
@@ -416,15 +588,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Approval policy passed to dsh headless (default: never).",
     )
     parser.add_argument(
-        "--no-stream-stderr",
-        action="store_true",
-        help="Buffer dsh stderr until exit instead of streaming live diagnostics.",
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_IDLE_TIMEOUT_SECONDS,
+        help=(
+            "Watchdog inactivity limit in seconds with zero events/output/session writes "
+            f"(default: {DEFAULT_IDLE_TIMEOUT_SECONDS}, 0 disables)."
+        ),
     )
     parser.add_argument(
-        "--heartbeat",
-        type=int,
-        default=DEFAULT_HEARTBEAT_SECONDS,
-        help=f"Heartbeat interval in seconds on stderr while idle (default: {DEFAULT_HEARTBEAT_SECONDS}, 0 disables).",
+        "--progress",
+        action="store_true",
+        help="Print live semantic step/tool progress lines to stderr (off by default).",
     )
     parser.add_argument(
         "--provider",
@@ -468,8 +643,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.heartbeat < 0:
-        print("[dsh-headless] setup error: --heartbeat must be >= 0.", file=sys.stderr)
+    if args.idle_timeout < 0:
+        print("[dsh-headless] setup error: --idle-timeout must be >= 0.", file=sys.stderr)
         return 2
 
     if os.environ.get(RECURSION_ENV_VAR) == "1":
@@ -496,9 +671,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[dsh-headless] setup error: {exc}", file=sys.stderr)
         return 2
 
-    use_json = args.json or args.summary_json
-    stream_stderr = not args.no_stream_stderr
-
     with tempfile.TemporaryDirectory(prefix="dsh-headless-") as tmp_dir:
         cmd: list[str] = [dsh_exe, "--profile", "headless"]
 
@@ -519,10 +691,9 @@ def main(argv: list[str] | None = None) -> int:
                     args.permission_mode,
                     "--approval-policy",
                     args.approval_policy,
+                    "--json",
                 ]
             )
-            if use_json:
-                cmd.append("--json")
             if args.session_id:
                 cmd.extend(["--session-id", args.session_id])
             for extra_dir in args.add_dir:
@@ -533,27 +704,72 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env[RECURSION_ENV_VAR] = "1"
 
-        returncode, stdout_text, stderr_text = _run_subprocess(
+        result = _run_subprocess(
             cmd=cmd,
             prompt_text=prompt_text,
             cwd=args.cwd,
             env=env,
-            stream_stderr=stream_stderr,
-            heartbeat_seconds=0 if args.dump_config else args.heartbeat,
+            raw_json_passthrough=args.json and not args.dump_config and not args.summary_json,
+            parse_events=not args.dump_config,
+            show_progress=args.progress and not args.dump_config,
+            mirror_stderr=True,
+            idle_timeout=0 if args.dump_config else args.idle_timeout,
         )
 
-    if not stream_stderr and stderr_text:
-        print(stderr_text, file=sys.stderr, end="")
+    returncode: int = result["returncode"]
+    stdout_text: str = result["stdout"]
+    stderr_text: str = result["stderr"]
+    stalled: bool = result["stalled"]
+    session_id: str | None = result["sessionId"]
+    last_event: str | None = result["lastEvent"]
+
+    if stalled:
+        alert = (
+            f"[dsh-headless] watchdog: no activity for {args.idle_timeout}s "
+            f"(sessionId={session_id or 'unknown'}, lastEvent={last_event or 'none'})\n"
+        )
+        sys.stderr.write(alert)
+        sys.stderr.flush()
+        stderr_text = (stderr_text + alert) if stderr_text else alert
+
+    if args.dump_config:
+        if stdout_text:
+            print(stdout_text, end="")
+        return returncode
 
     if args.summary_json:
         summary = parse_ndjson_summary(stdout_text)
+        if not summary["sessionId"] and session_id:
+            summary["sessionId"] = session_id
         if returncode != 0:
             summary["exitCode"] = returncode
+            if last_event:
+                summary["lastEvent"] = last_event
             if stderr_text.strip():
                 summary["stderr"] = stderr_text.strip()
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-    elif stdout_text:
+        return returncode
+
+    if args.json:
+        # Raw NDJSON lines were already streamed during execution.
+        return returncode
+
+    # Default plain-text mode: emit only the final answer to stdout (0 noise).
+    summary = parse_ndjson_summary(stdout_text)
+    final_text = summary["finalText"]
+    if final_text:
+        sys.stdout.write(final_text)
+        if not final_text.endswith("\n"):
+            sys.stdout.write("\n")
+        sys.stdout.flush()
+    elif returncode == 0 and stdout_text:
         print(stdout_text, end="")
+    elif returncode != 0:
+        reason = summary.get("reason")
+        if isinstance(reason, dict):
+            err_msg = (reason.get("error") or {}).get("message")
+            if isinstance(err_msg, str) and err_msg and err_msg not in stderr_text:
+                print(f"[dsh-headless] error: {err_msg}", file=sys.stderr)
 
     return returncode
 

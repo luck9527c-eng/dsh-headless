@@ -10,7 +10,7 @@ description: >-
 
 # Driving `dsh` Headless
 
-Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill's directory), which wraps `dsh --profile headless` safely on Windows/POSIX: UTF-8 `stdin` piping, `--permission-mode danger-full-access` + `--approval-policy never` by default, anti-recursion guard (`DSH_HEADLESS_ACTIVE=1`), live `stderr` diagnostics with a 30s idle heartbeat (no hard kill timeout), and an ephemeral `--patch` enabling local credentials plus the user's desktop `agent-default-model` / `llm-pi-ai` provider (with `low` effort injected) without copying secrets.
+Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill's directory), which wraps `dsh --profile headless` safely on Windows/POSIX: UTF-8 `stdin` piping, `--permission-mode danger-full-access` + `--approval-policy never` by default, anti-recursion guard (`DSH_HEADLESS_ACTIVE=1`), an internal silent watchdog (zero progress noise in caller context; trips with `sessionId` + `lastEvent` only after `--idle-timeout` seconds of total inactivity), and an ephemeral `--patch` enabling local credentials plus the user's desktop `agent-default-model` / `llm-pi-ai` provider (with `low` effort injected) without copying secrets.
 
 ## Workflow
 
@@ -18,7 +18,7 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    Unless resuming with `--session-id`, `dsh` starts with no conversation history. Include target file paths, scope, constraints, and desired output format. Instruct `dsh` not to delegate back to `dsh-headless`.
 
 2. **Invoke `scripts/run_dsh.py` in the target workspace**
-   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues. Run long tasks asynchronously via `run_command` (without wrapping `dsh` in a short hard timeout, especially under `--effort max`); `run_dsh.py` streams `stderr` live and emits `[dsh-headless] heartbeat: running (...)` every 30s of silence so progress stays visible in task logs.
+   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues. Run long tasks asynchronously via `run_command` without wrapping `dsh` in a short wall-clock kill timeout; the built-in watchdog keeps `stdout`/`stderr` completely silent while `dsh` is active and only alerts if `dsh` stalls.
 
    Single-shot (plain `stdout` result):
    ```powershell
@@ -41,12 +41,12 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    - `--permission-mode <read-only|workspace-write|danger-full-access>`: override sandbox preset (default `danger-full-access`).
    - `--approval-policy <ask|never>`: approval behavior (default `never`).
    - `--add-dir <path>`: repeatable `--add-dir` passthrough.
-   - `--json` / `--summary-json`: raw NDJSON stream or compact JSON summary (`sessionId`, `finalText`, `reason`, plus `exitCode`/`stderr` on error).
-   - `--heartbeat <seconds>`: idle heartbeat interval on `stderr` (default `30`, `0` disables).
-   - `--no-stream-stderr`: buffer `dsh` diagnostics until exit instead of streaming live.
+   - `--json` / `--summary-json`: raw NDJSON stream or compact JSON summary (`sessionId`, `finalText`, `reason`, plus `exitCode`/`lastEvent`/`stderr` on error).
+   - `--idle-timeout <seconds>`: watchdog inactivity limit across events, stderr, and session writes (default `600`, `0` disables).
+   - `--progress`: print semantic step/tool progress to `stderr` for manual debugging (off by default to avoid polluting caller context).
    - `--provider <id>` / `--model <id>` / `--effort <off|low|high|max>`: override desktop defaults (`DSH_HEADLESS_*` env vars also supported).
    - `--no-desktop-patch`: skip `~/.dsh/profiles/desktop/cordis.patch.yml` and run native `headless`.
 
 3. **Handle results and failures**
    - Exit code `0` means normal completion; inspect `stdout` (and `reason.kind` when using `--summary-json`).
-   - On non-zero exit, fail fast and report the exact exit code and `stderr` to the user. Never silently switch to another provider.
+   - On non-zero exit (including watchdog exit `124`, which reports `sessionId` and `lastEvent`), fail fast and report the exact exit code, `sessionId`, and `stderr` to the user. Never silently switch to another provider.

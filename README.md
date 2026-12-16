@@ -25,7 +25,7 @@
 - **零密钥落地**：运行前只抽取目标 Provider 配置写入临时 `--patch` 文件，退出后自动销毁，不在 Skill 目录中留存任何 API Key 或本地凭据；同时临时启用 `@deepseek-ai/dsh-credentials-local` 读取 `~/.dsh/.credentials.yaml`。
 - **Windows UTF-8 与长文本防转义**：通过 `scripts/run_dsh.py` 将 Prompt 以 UTF-8 通过 `stdin`（`-`）管道传入，规避 Windows 下 `dsh.cmd` 在中文、多行文本、引号和 `$变量` 上的命令行转义与乱码问题。
 - **自动注入 `low` 推理挡位**：运行时为所选 Provider 的模型补充 `low: low` 映射，支持 `off` / `low` / `high` / `max` 四挡切换。
-- **防递归保护 & 实时心跳（不设硬超时强杀）**：通过 `DSH_HEADLESS_ACTIVE=1` 阻止 `dsh` 嵌套调用自身（退出码 `3`）；默认实时透传 `stderr` 诊断，并在无新输出时每 30 秒打印一次心跳 `[dsh-headless] heartbeat: running (...)`，避免长耗时 `max` 推理任务因超时参数被中途误杀。
+- **防递归保护 & 静默看门狗（0 上下文污染）**：通过 `DSH_HEADLESS_ACTIVE=1` 阻止 `dsh` 嵌套调用自身（退出码 `3`）；脚本内部以 `--json` 静默监控每一轮事件与 `~/.dsh/sessions/` 写盘活动，正常执行期间不向调用方吐出任何心跳或过程噪音；只有连续 `--idle-timeout` 秒（默认 `600s`）彻底无任何活动时才判定失联，清理进程树并带出 `sessionId` 与 `lastEvent` 告警退出（退出码 `124`）。人工终端排障时可显式加 `--progress` 查看实时步骤。
 - **单次直出 & 多轮续传**：默认纯文本直接打印到 `stdout`；需要多轮追问时可用 `--summary-json` 提取 `sessionId`，再配合 `--session-id` 续跑同一会话。
 
 ---
@@ -130,9 +130,9 @@ python ~/.agents/skills/dsh-headless/scripts/run_dsh.py --cwd /path/to/repo --se
 | `--add-dir <path>` | - | 透传给 `dsh --add-dir`（可重复指定） | `[]` |
 | `--session-id <id>` | - | 恢复指定的历史会话 | - |
 | `--json` | - | 原样透传 `dsh --json` 的 NDJSON 事件流 | `false` |
-| `--summary-json` | - | 输出精简 JSON（`sessionId`、`finalText`、`reason`；失败时附带 `exitCode`/`stderr`） | `false` |
-| `--heartbeat <seconds>` | - | 无新输出时向 `stderr` 打印心跳的间隔秒数（`0` 关闭） | `30` |
-| `--no-stream-stderr` | - | 改为进程退出后再输出 `stderr`，关闭实时诊断透传 | `false` |
+| `--summary-json` | - | 输出精简 JSON（`sessionId`、`finalText`、`reason`；失败时附带 `exitCode`/`lastEvent`/`stderr`） | `false` |
+| `--idle-timeout <seconds>` | - | 静默看门狗失联判定阈值：连续无事件、无 stderr 且无 session 写盘的秒数（`0` 关闭） | `600` |
+| `--progress` | - | 调试开关：向 `stderr` 实时打印语义化步骤/工具进度（默认关闭以保持 0 污染） | `false` |
 | `--provider <id>` | `DSH_HEADLESS_PROVIDER` | 指定桌面端 `llm-pi-ai` 下的 Provider | 自动读取桌面端 `agent-default-model` |
 | `--model <id>` | `DSH_HEADLESS_MODEL` | 指定模型 ID | 自动读取桌面端 `agent-default-model` |
 | `--effort <tier>` | `DSH_HEADLESS_EFFORT` | 推理挡位：`off` / `low` / `high` / `max` | 桌面端默认或 `max` |

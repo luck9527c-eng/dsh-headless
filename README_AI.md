@@ -63,6 +63,11 @@ Never print or copy raw API keys from `desktop/cordis.patch.yml` or `~/.dsh/.cre
    python "<skill_dir>/scripts/run_dsh.py" --effort low --summary-json --prompt "Reply with exactly OK" --timeout 60
    ```
 
+### Step 5: Post-Setup Cleanup (Save Tokens & Keep Skill Lean)
+Once Step 4 passes, clean up setup/human documentation inside `<skill_dir>` so agents inspecting the skill folder never waste context tokens reading `README.md` or `README_AI.md`:
+- **Standard install (no `git pull` needed)**: Delete `README.md`, `README_AI.md`, and `.git/` (and optionally `tests/`), keeping only `SKILL.md` and `scripts/run_dsh.py` as the active runtime skill.
+- **If the user explicitly wants to keep `.git` for future `git pull` updates**: Keep `README.md` / `README_AI.md` untouched (or run `git update-index --assume-unchanged` only if requested) so the working tree stays clean.
+
 ---
 
 ## 3. Critical Constraints & Gotchas for AI Agents

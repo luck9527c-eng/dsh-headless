@@ -7,6 +7,17 @@
 
 ---
 
+## 本 Skill 可以做什么？
+
+让你在 **Codex**、**Claude Code**、**Antigravity**、**Zcode** 等支持 Agent Skills 的主流 AI 开发代理中，**直接调用本机原生的 `dsh`**（DeepSeek Harness）协同工作，**彻底告别手动“Prompt 搬运工”**：
+
+- **无需人工复制粘贴**：不再需要切到桌面端或另一个终端手动贴代码、等结果、再人工搬回主 Agent；主 Agent 可自动把子任务发给 `dsh --profile headless`，直接拿回结论继续推进。
+- **跨 Agent 组合与第二意见（Second Opinion）**：主 Agent 写完方案或改完代码后，可直接拉起原生 `dsh` 做独立 Code Review、Bug 交叉诊断或方案对比。
+- **上下文卸载（Context Offloading）**：把耗费上下文的独立探索、日志排查、文件审计等子任务外包给 `dsh` 单独跑完再回传摘要，保持主会话窗口轻量。
+- **多轮续跑**：复杂任务可通过 `--summary-json` 拿到 `sessionId`，由主 Agent 自动接力追问或追加修复指令。
+
+---
+
 ## 核心特性
 
 - **适配新版 `dsh` 无头入口**：基于 `dsh --profile headless`（`dsh 0.3.0-rc.1` 实测可用），默认开启 `--permission-mode danger-full-access` 与 `--approval-policy never`，也可按需切换 `read-only` / `workspace-write`。

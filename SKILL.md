@@ -18,7 +18,7 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    Unless resuming with `--session-id`, `dsh` starts with no conversation history. Include target file paths, scope, constraints, and desired output format. Instruct `dsh` not to delegate back to `dsh-headless`.
 
 2. **Invoke `scripts/run_dsh.py` in the target workspace**
-   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues. Run long tasks asynchronously via `run_command` without wrapping `dsh` in a short wall-clock kill timeout; the built-in watchdog keeps `stdout`/`stderr` completely silent while `dsh` is active and only alerts if `dsh` stalls.
+   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues. Run long tasks asynchronously via your shell/command tool without wrapping `dsh` in a short wall-clock kill timeout; the built-in watchdog keeps `stdout`/`stderr` completely silent while `dsh` is active and only alerts if `dsh` stalls.
 
    Single-shot (plain `stdout` result):
    ```powershell
@@ -44,8 +44,9 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    - `--json` / `--summary-json`: raw NDJSON stream or compact JSON summary (`sessionId`, `finalText`, `reason`, plus `exitCode`/`lastEvent`/`stderr` on error).
    - `--idle-timeout <seconds>`: watchdog inactivity limit across events, stderr, and session writes (default `600`, `0` disables).
    - `--progress`: print semantic step/tool progress to `stderr` for manual debugging (off by default to avoid polluting caller context).
-   - `--provider <id>` / `--model <id>` / `--effort <off|low|high|max>`: override desktop defaults (`DSH_HEADLESS_*` env vars also supported).
-   - `--no-desktop-patch`: skip `~/.dsh/profiles/desktop/cordis.patch.yml` and run native `headless`.
+   - `--provider <id>` / `--model <id>` / `--effort <off|low|high|max>`: override desktop defaults (`DSH_HEADLESS_*` env vars also supported; works with both custom `llm-pi-ai` providers and built-in `deepseek-official`).
+   - `--no-desktop-patch`: skip `$DSH_HOME/profiles/desktop/cordis.patch.yml` and run native `headless`.
+   - `--dump-config`: print composed `dsh` config without executing a task (useful for troubleshooting).
 
 3. **Handle results and failures**
    - Exit code `0` means normal completion; inspect `stdout` (and `reason.kind` when using `--summary-json`).

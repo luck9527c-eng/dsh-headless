@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,13 +20,28 @@ from typing import Any
 
 import yaml
 
-DEFAULT_DESKTOP_PATCH = pathlib.Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
-DEFAULT_SESSIONS_DIR = pathlib.Path.home() / ".dsh" / "sessions"
 DEFAULT_EFFORT = "max"
 DEFAULT_IDLE_TIMEOUT_SECONDS = 600
 PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 APPROVAL_POLICIES = ("ask", "never")
 RECURSION_ENV_VAR = "DSH_HEADLESS_ACTIVE"
+BUILTIN_PROVIDERS = frozenset({"deepseek-official"})
+
+
+def get_dsh_home() -> pathlib.Path:
+    """Resolve `$DSH_HOME`, defaulting to `~/.dsh`."""
+    override = os.environ.get("DSH_HOME")
+    if override:
+        return pathlib.Path(override).expanduser()
+    return pathlib.Path.home() / ".dsh"
+
+
+def default_desktop_patch_path() -> pathlib.Path:
+    return get_dsh_home() / "profiles" / "desktop" / "cordis.patch.yml"
+
+
+def default_sessions_dir() -> pathlib.Path:
+    return get_dsh_home() / "sessions"
 
 
 class _DshYamlLoader(yaml.SafeLoader):
@@ -89,13 +105,52 @@ def _first_model_id(provider_cfg: dict[str, Any]) -> str | None:
     return None
 
 
+def _build_builtin_patch(
+    resolved_provider: str | None,
+    model: str | None,
+    effort: str | None,
+    desktop_default: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Build patch for built-in official DeepSeek providers (no `llm-pi-ai` block needed)."""
+    entries: list[dict[str, Any]] = [
+        {
+            "id": "credentials",
+            "name": "@deepseek-ai/dsh-credentials-local",
+            "disabled": False,
+        }
+    ]
+    model_cfg: dict[str, Any] = {}
+    effective_provider = resolved_provider or desktop_default.get("provider")
+    effective_model = model or (
+        desktop_default.get("model")
+        if desktop_default.get("provider") == effective_provider
+        else None
+    )
+    effective_effort = effort or desktop_default.get("reasoningEffort")
+    if effective_provider:
+        model_cfg["provider"] = effective_provider
+    if effective_model:
+        model_cfg["model"] = effective_model
+    if effective_effort:
+        model_cfg["reasoningEffort"] = effective_effort
+    if model_cfg:
+        entries.append(
+            {
+                "id": "agent-default-model",
+                "name": "@deepseek-ai/dsh-agent-default-model",
+                "config": model_cfg,
+            }
+        )
+    return entries
+
+
 def build_model_patch(
     desktop_patch_path: pathlib.Path,
     provider: str | None = None,
     model: str | None = None,
     effort: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract only the target provider from desktop patch and configure default model."""
+    """Extract target provider from desktop patch (or use built-in official provider)."""
     if not desktop_patch_path.is_file():
         raise FileNotFoundError(
             f"Desktop patch file not found: {desktop_patch_path} "
@@ -120,10 +175,17 @@ def build_model_patch(
             if isinstance(found_cfg, dict):
                 desktop_default = found_cfg
 
-    if not providers:
-        raise ValueError(f"No `llm-pi-ai` providers found in {desktop_patch_path}")
-
     resolved_provider = provider or desktop_default.get("provider")
+
+    # Built-in official DeepSeek provider (or desktop config without custom llm-pi-ai).
+    if resolved_provider in BUILTIN_PROVIDERS or (not providers and not provider):
+        return _build_builtin_patch(resolved_provider, model, effort, desktop_default)
+
+    if not providers:
+        raise KeyError(
+            f"Provider '{resolved_provider}' not found: no `llm-pi-ai` providers in {desktop_patch_path}"
+        )
+
     if not resolved_provider:
         if len(providers) == 1:
             resolved_provider = next(iter(providers))
@@ -289,7 +351,7 @@ def parse_ndjson_summary(stdout_text: str) -> dict[str, Any]:
 
 
 def _find_session_dir(sessions_root: pathlib.Path, session_id: str) -> pathlib.Path | None:
-    """Locate the persisted session directory for `session_id` under `~/.dsh/sessions`."""
+    """Locate the persisted session directory for `session_id` under `$DSH_HOME/sessions`."""
     if not sessions_root.is_dir():
         return None
     try:
@@ -324,14 +386,35 @@ def _session_dir_snapshot(session_dir: pathlib.Path | None) -> tuple[int, int] |
 
 def _terminate_process_tree(proc: Any) -> None:
     """Terminate dsh and any child processes cleanly on watchdog trip or interrupt."""
-    if sys.platform == "win32" and getattr(proc, "pid", None):
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32" and pid:
         subprocess.run(
-            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
         return
+
+    if os.name != "nt" and pid and hasattr(os, "killpg"):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                proc.kill()
+            proc.wait()
+        return
+
     proc.terminate()
     try:
         proc.wait(timeout=5)
@@ -426,20 +509,24 @@ def _run_subprocess(
     show_progress: bool,
     mirror_stderr: bool,
     idle_timeout: int,
-    sessions_dir: pathlib.Path = DEFAULT_SESSIONS_DIR,
+    sessions_dir: pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Run dsh under a silent internal watchdog that alerts only on true inactivity."""
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if prompt_text is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        cwd=cwd,
-        env=env,
-    )
+    resolved_sessions_dir = sessions_dir if sessions_dir is not None else default_sessions_dir()
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE if prompt_text is not None else None,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "cwd": cwd,
+        "env": env,
+    }
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
@@ -487,7 +574,7 @@ def _run_subprocess(
             if prompt_text:
                 proc.stdin.write(prompt_text)
             proc.stdin.close()
-        except BrokenPipeError:
+        except (BrokenPipeError, OSError):
             pass
 
     cached_session_dir: pathlib.Path | None = None
@@ -510,13 +597,17 @@ def _run_subprocess(
                 if sid and (now - last_session_poll) >= 5.0:
                     last_session_poll = now
                     if cached_session_dir is None:
-                        cached_session_dir = _find_session_dir(sessions_dir, sid)
+                        cached_session_dir = _find_session_dir(resolved_sessions_dir, sid)
                     snap = _session_dir_snapshot(cached_session_dir)
-                    if snap is not None and snap != last_snapshot:
-                        last_snapshot = snap
-                        with state_lock:
-                            state["last_activity"] = now
-                        idle_for = 0.0
+                    if snap is not None:
+                        if last_snapshot is None:
+                            # Establish baseline without resetting idle clock.
+                            last_snapshot = snap
+                        elif snap != last_snapshot:
+                            last_snapshot = snap
+                            with state_lock:
+                                state["last_activity"] = now
+                            idle_for = 0.0
 
                 if idle_timeout > 0 and idle_for >= idle_timeout:
                     stalled = True
@@ -604,7 +695,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         default=os.environ.get("DSH_HEADLESS_PROVIDER"),
-        help="Provider id under desktop `llm-pi-ai` (defaults to desktop `agent-default-model`).",
+        help="Provider id under desktop `llm-pi-ai` (or `deepseek-official`).",
     )
     parser.add_argument(
         "--model",
@@ -618,8 +709,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--desktop-patch",
-        default=os.environ.get("DSH_HEADLESS_DESKTOP_PATCH") or str(DEFAULT_DESKTOP_PATCH),
-        help="Path to desktop cordis.patch.yml.",
+        default=os.environ.get("DSH_HEADLESS_DESKTOP_PATCH") or str(default_desktop_patch_path()),
+        help="Path to desktop cordis.patch.yml (respects $DSH_HOME).",
     )
     parser.add_argument(
         "--no-desktop-patch",
@@ -635,10 +726,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    if hasattr(sys.stderr, "reconfigure"):
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -655,6 +745,8 @@ def main(argv: list[str] | None = None) -> int:
         return 3
 
     try:
+        if not pathlib.Path(args.cwd).is_dir():
+            raise FileNotFoundError(f"Working directory not found: {args.cwd}")
         dsh_exe = resolve_dsh_executable()
         prompt_text = read_prompt(args)
         patch_entries = (
@@ -762,7 +854,7 @@ def main(argv: list[str] | None = None) -> int:
         if not final_text.endswith("\n"):
             sys.stdout.write("\n")
         sys.stdout.flush()
-    elif returncode == 0 and stdout_text:
+    elif returncode == 0 and summary["eventCount"] == 0 and stdout_text:
         print(stdout_text, end="")
     elif returncode != 0:
         reason = summary.get("reason")

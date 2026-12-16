@@ -21,7 +21,7 @@
 ## 核心特性
 
 - **适配新版 `dsh` 无头入口**：基于 `dsh --profile headless`（`dsh 0.3.0-rc.1` 实测可用），默认开启 `--permission-mode danger-full-access` 与 `--approval-policy never`，也可按需切换 `read-only` / `workspace-write`。
-- **自动读取本机桌面端默认配置**：无需手动改代码，脚本默认从 `~/.dsh/profiles/desktop/cordis.patch.yml` 的 `agent-default-model` 自动识别你的默认 `provider`、`model` 和 `reasoningEffort`；纯命令行用户也可通过 `--no-desktop-patch` 原生运行。
+- **自动读取本机桌面端默认配置**：无需手动改代码，脚本支持 `$DSH_HOME`（默认 `~/.dsh`），自动从 `profiles/desktop/cordis.patch.yml` 识别你的默认 `provider`、`model` 和 `reasoningEffort`（同时兼容 `llm-pi-ai` 自定义提供商与官方 `deepseek-official`）；纯命令行用户也可通过 `--no-desktop-patch` 原生运行。
 - **零密钥落地**：运行前只抽取目标 Provider 配置写入临时 `--patch` 文件，退出后自动销毁，不在 Skill 目录中留存任何 API Key 或本地凭据；同时临时启用 `@deepseek-ai/dsh-credentials-local` 读取 `~/.dsh/.credentials.yaml`。
 - **Windows UTF-8 与长文本防转义**：通过 `scripts/run_dsh.py` 将 Prompt 以 UTF-8 通过 `stdin`（`-`）管道传入，规避 Windows 下 `dsh.cmd` 在中文、多行文本、引号和 `$变量` 上的命令行转义与乱码问题。
 - **自动注入 `low` 推理挡位**：运行时为所选 Provider 的模型补充 `low: low` 映射，支持 `off` / `low` / `high` / `max` 四挡切换。
@@ -41,6 +41,7 @@ dsh-headless/
 │   └── test_run_dsh.py     # 离线单元测试（无模型调用）
 ├── README.md               # 面向人类用户的说明文档
 ├── README_AI.md            # 面向 AI 助手的安装、配置与排障指南
+├── LICENSE                 # MIT License
 └── .gitignore
 ```
 
@@ -136,7 +137,7 @@ python ~/.agents/skills/dsh-headless/scripts/run_dsh.py --cwd /path/to/repo --se
 | `--provider <id>` | `DSH_HEADLESS_PROVIDER` | 指定桌面端 `llm-pi-ai` 下的 Provider | 自动读取桌面端 `agent-default-model` |
 | `--model <id>` | `DSH_HEADLESS_MODEL` | 指定模型 ID | 自动读取桌面端 `agent-default-model` |
 | `--effort <tier>` | `DSH_HEADLESS_EFFORT` | 推理挡位：`off` / `low` / `high` / `max` | 桌面端默认或 `max` |
-| `--desktop-patch <path>` | `DSH_HEADLESS_DESKTOP_PATCH` | 指定用于抽取 Provider 的 `cordis.patch.yml` | `~/.dsh/profiles/desktop/cordis.patch.yml` |
+| `--desktop-patch <path>` | `DSH_HEADLESS_DESKTOP_PATCH` | 指定用于抽取 Provider 的 `cordis.patch.yml`（默认跟随 `$DSH_HOME`） | `$DSH_HOME/profiles/desktop/cordis.patch.yml` |
 | `--no-desktop-patch` | - | 跳过桌面端配置抽取，直接跑原生 `headless` | `false` |
 | `--dump-config` | - | 仅合成配置并输出 `dsh --dump-config` 结果 | `false` |
 

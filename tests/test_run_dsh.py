@@ -320,6 +320,82 @@ class RunDshTests(unittest.TestCase):
         self.assertIn("tool read(SKILL.md)", stderr_buf.getvalue())
         self.assertIn("final (completed)", stderr_buf.getvalue())
 
+    def test_build_model_patch_supports_official_deepseek_without_llm_pi_ai(self) -> None:
+        official_patch = """\
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            patch_file = pathlib.Path(tmp) / "cordis.patch.yml"
+            patch_file.write_text(official_patch, encoding="utf-8")
+
+            entries = run_dsh.build_model_patch(patch_file)
+            with self.assertRaises(KeyError):
+                run_dsh.build_model_patch(patch_file, provider="nonexistent-custom")
+
+        by_id = {e["id"]: e for e in entries}
+        self.assertFalse(by_id["credentials"]["disabled"])
+        self.assertNotIn("llm-pi-ai", by_id)
+        self.assertEqual(
+            by_id["agent-default-model"]["config"],
+            {"provider": "deepseek-official", "model": "deepseek-flash"},
+        )
+
+    def test_plain_mode_empty_final_text_does_not_leak_raw_ndjson(self) -> None:
+        def fake_run(**kwargs: object) -> dict[str, object]:
+            return {
+                "returncode": 0,
+                "stdout": (
+                    '{"type":"session","sessionId":"s-empty"}\n'
+                    '{"type":"tool_result","status":"completed","result":"HUGE SECRET OUTPUT"}\n'
+                    '{"type":"final","sessionId":"s-empty","reason":{"kind":"completed"},"text":""}\n'
+                ),
+                "stderr": "",
+                "stalled": False,
+                "sessionId": "s-empty",
+                "lastEvent": "final (completed)",
+            }
+
+        clean_env = {k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR}
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(run_dsh, "resolve_dsh_executable", return_value="dsh"),
+            mock.patch.object(run_dsh, "_run_subprocess", side_effect=fake_run),
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
+                rc = run_dsh.main(["--no-desktop-patch", "--prompt", "edit file silently"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_nonexistent_cwd_returns_setup_error_code_2(self) -> None:
+        clean_env = {k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr):
+                rc = run_dsh.main(
+                    ["--no-desktop-patch", "--cwd", "/definitely-does-not-exist-xyz", "--prompt", "hi"]
+                )
+        self.assertEqual(rc, 2)
+        self.assertIn("Working directory not found", stderr.getvalue())
+
+    def test_dsh_home_env_is_respected(self) -> None:
+        with mock.patch.dict(os.environ, {"DSH_HOME": "/custom/dsh-home"}):
+            self.assertEqual(
+                run_dsh.default_desktop_patch_path(),
+                pathlib.Path("/custom/dsh-home/profiles/desktop/cordis.patch.yml"),
+            )
+            self.assertEqual(
+                run_dsh.default_sessions_dir(),
+                pathlib.Path("/custom/dsh-home/sessions"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

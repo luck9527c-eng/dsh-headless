@@ -14,7 +14,11 @@ Why the wrapper exists (do not bypass it with raw `dsh` CLI args unless intentio
 1. `dsh --profile desktop` fails in CLI (`profile "desktop" is managed exclusively by the Electron application`).
 2. `dsh --profile headless` disables `@deepseek-ai/dsh-credentials-local` by default, causing `MISSING_CREDENTIAL` for providers that rely on `~/.dsh/.credentials.yaml`.
 3. On Windows, `dsh` resolves to `dsh.cmd`; passing multiline prompts, Chinese text, quotes, or `$variables` as positional arguments corrupts escaping or hits encoding issues. `run_dsh.py` pipes UTF-8 via `stdin` (`-`) and reconfigures stdout/stderr to UTF-8.
-4. By default, `run_dsh.py` reads `$DSH_HOME/profiles/desktop/cordis.patch.yml` (defaulting to `~/.dsh`), auto-discovers `agent-default-model` (`provider`, `model`, `reasoningEffort`), handles both custom `llm-pi-ai` providers (extracting only the target provider and injecting `low: "low"` into `reasoningEfforts`) and built-in `deepseek-official`, enables `credentials`, writes an ephemeral `--patch` file in a temporary directory, and deletes it on exit. No API keys are stored in the skill directory. Pure CLI users can pass `--no-desktop-patch`.
+4. Model resolution is designed to minimize first-run config errors:
+   - Respects `$DSH_HOME` (default `~/.dsh`).
+   - If `$DSH_HOME/profiles/headless/cordis.patch.yml` already configures `llm-pi-ai` or `agent-default-model` (and no CLI override is given), `run_dsh.py` respects it directly.
+   - Otherwise, if `desktop/cordis.patch.yml` exists, it auto-discovers `agent-default-model` (preferring DeepSeek models if unspecified), isolates only the target `llm-pi-ai` provider (or uses built-in `deepseek-official`), enables `credentials`, injects `low: "low"` only into models declaring `reasoningEfforts`, and **omits** `reasoningEffort` for models that do not declare `reasoningEfforts` (preventing `UNSUPPORTED_REASONING_EFFORT`).
+   - If no `desktop/cordis.patch.yml` exists (pure CLI install), it smoothly falls back to native `headless` + `credentials` instead of failing. No API keys are stored in the skill directory.
 
 ---
 

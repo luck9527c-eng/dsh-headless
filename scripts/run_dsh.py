@@ -40,6 +40,10 @@ def default_desktop_patch_path() -> pathlib.Path:
     return get_dsh_home() / "profiles" / "desktop" / "cordis.patch.yml"
 
 
+def default_headless_patch_path() -> pathlib.Path:
+    return get_dsh_home() / "profiles" / "headless" / "cordis.patch.yml"
+
+
 def default_sessions_dir() -> pathlib.Path:
     return get_dsh_home() / "sessions"
 
@@ -96,13 +100,76 @@ def _inject_low_effort(provider_cfg: dict[str, Any]) -> None:
             model_entry["reasoningEfforts"] = updated
 
 
-def _first_model_id(provider_cfg: dict[str, Any]) -> str | None:
+def _preferred_model_id(provider_cfg: dict[str, Any]) -> str | None:
+    """Prefer the first DeepSeek model id; fall back to the first declared model id."""
+    models = provider_cfg.get("models")
+    if not isinstance(models, list):
+        return None
+    first_id: str | None = None
+    for entry in models:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]:
+            mid = entry["id"]
+            if first_id is None:
+                first_id = mid
+            if "deepseek" in mid.lower():
+                return mid
+    return first_id
+
+
+def _find_model_entry(provider_cfg: dict[str, Any], model_id: str) -> dict[str, Any] | None:
     models = provider_cfg.get("models")
     if isinstance(models, list):
         for entry in models:
-            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]:
-                return entry["id"]
+            if isinstance(entry, dict) and entry.get("id") == model_id:
+                return entry
     return None
+
+
+def _resolve_effort_for_model(
+    provider_cfg: dict[str, Any],
+    resolved_provider: str,
+    resolved_model: str,
+    explicit_effort: str | None,
+    desktop_default: dict[str, Any],
+) -> str | None:
+    """Choose a reasoningEffort supported by the model; omit when model declares none."""
+    if explicit_effort:
+        return explicit_effort
+
+    model_entry = _find_model_entry(provider_cfg, resolved_model)
+    efforts = model_entry.get("reasoningEfforts") if isinstance(model_entry, dict) else None
+    if not isinstance(efforts, dict) or not efforts:
+        return None
+
+    desktop_effort = (
+        desktop_default.get("reasoningEffort")
+        if desktop_default.get("provider") == resolved_provider
+        and desktop_default.get("model") == resolved_model
+        else None
+    )
+    if isinstance(desktop_effort, str) and desktop_effort in efforts:
+        return desktop_effort
+
+    for preferred in (DEFAULT_EFFORT, "high"):
+        if preferred in efforts:
+            return preferred
+    return None
+
+
+def _headless_has_model_config(headless_patch_path: pathlib.Path) -> bool:
+    """Return True if the user already configured models directly in headless/cordis.patch.yml."""
+    if not headless_patch_path.is_file():
+        return False
+    try:
+        raw = yaml.load(headless_patch_path.read_text(encoding="utf-8"), Loader=_DshYamlLoader)
+    except Exception:
+        return False
+    if not isinstance(raw, list):
+        return False
+    return any(
+        isinstance(entry, dict) and entry.get("id") in ("llm-pi-ai", "agent-default-model")
+        for entry in raw
+    )
 
 
 def _build_builtin_patch(
@@ -209,13 +276,26 @@ def build_model_patch(
         if desktop_default.get("provider") == resolved_provider and desktop_default.get("model"):
             resolved_model = desktop_default["model"]
         else:
-            resolved_model = _first_model_id(provider_cfg)
+            resolved_model = _preferred_model_id(provider_cfg)
     if not resolved_model:
         raise ValueError(
             f"Cannot infer model for provider '{resolved_provider}'; pass --model."
         )
 
-    resolved_effort = effort or desktop_default.get("reasoningEffort") or DEFAULT_EFFORT
+    resolved_effort = _resolve_effort_for_model(
+        provider_cfg=provider_cfg,
+        resolved_provider=resolved_provider,
+        resolved_model=resolved_model,
+        explicit_effort=effort,
+        desktop_default=desktop_default,
+    )
+
+    agent_model_cfg: dict[str, Any] = {
+        "provider": resolved_provider,
+        "model": resolved_model,
+    }
+    if resolved_effort is not None:
+        agent_model_cfg["reasoningEffort"] = resolved_effort
 
     return [
         {
@@ -235,11 +315,7 @@ def build_model_patch(
         {
             "id": "agent-default-model",
             "name": "@deepseek-ai/dsh-agent-default-model",
-            "config": {
-                "provider": resolved_provider,
-                "model": resolved_model,
-                "reasoningEffort": resolved_effort,
-            },
+            "config": agent_model_cfg,
         },
     ]
 
@@ -709,8 +785,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--desktop-patch",
-        default=os.environ.get("DSH_HEADLESS_DESKTOP_PATCH") or str(default_desktop_patch_path()),
-        help="Path to desktop cordis.patch.yml (respects $DSH_HOME).",
+        default=os.environ.get("DSH_HEADLESS_DESKTOP_PATCH"),
+        help="Path to desktop cordis.patch.yml (defaults to $DSH_HOME/profiles/desktop/cordis.patch.yml when present).",
     )
     parser.add_argument(
         "--no-desktop-patch",
@@ -749,16 +825,40 @@ def main(argv: list[str] | None = None) -> int:
             raise FileNotFoundError(f"Working directory not found: {args.cwd}")
         dsh_exe = resolve_dsh_executable()
         prompt_text = read_prompt(args)
-        patch_entries = (
-            None
-            if args.no_desktop_patch
-            else build_model_patch(
+        if args.no_desktop_patch:
+            patch_entries = None
+        elif args.desktop_patch:
+            patch_entries = build_model_patch(
                 pathlib.Path(args.desktop_patch),
                 args.provider,
                 args.model,
                 args.effort,
             )
-        )
+        elif (
+            _headless_has_model_config(default_headless_patch_path())
+            and not args.provider
+            and not args.model
+            and not args.effort
+        ):
+            patch_entries = None
+        else:
+            auto_desktop = default_desktop_patch_path()
+            if auto_desktop.is_file():
+                patch_entries = build_model_patch(
+                    auto_desktop,
+                    args.provider,
+                    args.model,
+                    args.effort,
+                )
+            elif args.provider and args.provider not in BUILTIN_PROVIDERS:
+                raise FileNotFoundError(
+                    f"Desktop patch file not found: {auto_desktop} "
+                    f"(needed to resolve custom provider '{args.provider}')"
+                )
+            else:
+                patch_entries = _build_builtin_patch(
+                    args.provider, args.model, args.effort, {}
+                )
     except Exception as exc:
         print(f"[dsh-headless] setup error: {exc}", file=sys.stderr)
         return 2

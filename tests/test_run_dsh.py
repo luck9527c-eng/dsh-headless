@@ -396,6 +396,123 @@ class RunDshTests(unittest.TestCase):
                 pathlib.Path("/custom/dsh-home/sessions"),
             )
 
+    def test_effort_omitted_when_model_declares_no_reasoning_efforts(self) -> None:
+        patch_yaml = """\
+- id: llm-pi-ai
+  config:
+    providers:
+      relay:
+        models:
+          - id: gpt-plain
+          - id: deepseek-chat-plain
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            patch_file = pathlib.Path(tmp) / "cordis.patch.yml"
+            patch_file.write_text(patch_yaml, encoding="utf-8")
+
+            entries = run_dsh.build_model_patch(patch_file)
+
+        by_id = {e["id"]: e for e in entries}
+        # Prefers deepseek model and omits reasoningEffort because none is declared.
+        self.assertEqual(
+            by_id["agent-default-model"]["config"],
+            {"provider": "relay", "model": "deepseek-chat-plain"},
+        )
+
+    def test_effort_falls_back_to_high_when_max_not_supported(self) -> None:
+        patch_yaml = """\
+- id: llm-pi-ai
+  config:
+    providers:
+      relay:
+        models:
+          - id: deepseek-v4
+            reasoningEfforts:
+              off: null
+              high: high
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            patch_file = pathlib.Path(tmp) / "cordis.patch.yml"
+            patch_file.write_text(patch_yaml, encoding="utf-8")
+
+            entries = run_dsh.build_model_patch(patch_file)
+
+        by_id = {e["id"]: e for e in entries}
+        self.assertEqual(
+            by_id["agent-default-model"]["config"],
+            {"provider": "relay", "model": "deepseek-v4", "reasoningEffort": "high"},
+        )
+
+    def test_existing_headless_patch_is_respected_without_overriding(self) -> None:
+        captured_calls: list[dict[str, object]] = []
+
+        def fake_run(**kwargs: object) -> dict[str, object]:
+            captured_calls.append(kwargs)
+            return {
+                "returncode": 0,
+                "stdout": '{"type":"final","sessionId":"s-h","reason":{"kind":"completed"},"text":"OK"}\n',
+                "stderr": "",
+                "stalled": False,
+                "sessionId": "s-h",
+                "lastEvent": "final (completed)",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            headless_dir = pathlib.Path(tmp) / "profiles" / "headless"
+            headless_dir.mkdir(parents=True)
+            (headless_dir / "cordis.patch.yml").write_text(
+                '- id: agent-default-model\n  config:\n    provider: deepseek-official\n',
+                encoding="utf-8",
+            )
+            clean_env = {
+                k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR
+            }
+            clean_env["DSH_HOME"] = tmp
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(run_dsh, "resolve_dsh_executable", return_value="dsh"),
+                mock.patch.object(run_dsh, "_run_subprocess", side_effect=fake_run),
+            ):
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout):
+                    rc = run_dsh.main(["--prompt", "hi"])
+
+        self.assertEqual(rc, 0)
+        cmd = captured_calls[0]["cmd"]
+        assert isinstance(cmd, list)
+        self.assertNotIn("--patch", cmd)
+
+    def test_missing_desktop_patch_falls_back_to_native_headless_smoothly(self) -> None:
+        captured_calls: list[dict[str, object]] = []
+
+        def fake_run(**kwargs: object) -> dict[str, object]:
+            captured_calls.append(kwargs)
+            return {
+                "returncode": 0,
+                "stdout": '{"type":"final","sessionId":"s-cli","reason":{"kind":"completed"},"text":"OK"}\n',
+                "stderr": "",
+                "stalled": False,
+                "sessionId": "s-cli",
+                "lastEvent": "final (completed)",
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_env = {
+                k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR
+            }
+            clean_env["DSH_HOME"] = tmp
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(run_dsh, "resolve_dsh_executable", return_value="dsh"),
+                mock.patch.object(run_dsh, "_run_subprocess", side_effect=fake_run),
+            ):
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout):
+                    rc = run_dsh.main(["--prompt", "hi"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout.getvalue(), "OK\n")
+
 
 if __name__ == "__main__":
     unittest.main()

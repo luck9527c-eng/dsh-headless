@@ -21,7 +21,9 @@
 ## 核心特性
 
 - **适配新版 `dsh` 无头入口**：基于 `dsh --profile headless`（`dsh 0.3.0-rc.1` 实测可用），默认开启 `--permission-mode danger-full-access` 与 `--approval-policy never`，也可按需切换 `read-only` / `workspace-write`。
-- **自动读取本机桌面端默认配置**：无需手动改代码，脚本支持 `$DSH_HOME`（默认 `~/.dsh`），自动从 `profiles/desktop/cordis.patch.yml` 识别你的默认 `provider`、`model` 和 `reasoningEffort`（同时兼容 `llm-pi-ai` 自定义提供商与官方 `deepseek-official`）；纯命令行用户也可通过 `--no-desktop-patch` 原生运行。
+- **智能适配本机配置（防模型配置报错）**：
+  - 支持 `$DSH_HOME`（默认 `~/.dsh`）：若用户已在 `profiles/headless/cordis.patch.yml` 自行配置模型，则直接尊重 `headless` 配置；否则自动读取 `desktop/cordis.patch.yml` 的 `agent-default-model`（同时兼容自定义 `llm-pi-ai` 与官方 `deepseek-official`；未设默认模型时优先匹配 DeepSeek 模型）。
+  - **纯 CLI 用户免报错**：若本机无桌面端配置，自动平滑回退到原生 `headless` + 本地凭据；且仅在模型实际声明了 `reasoningEfforts` 时才注入推理挡位，避免不支持推理挡位的模型触发 `UNSUPPORTED_REASONING_EFFORT`。
 - **零密钥落地**：运行前只抽取目标 Provider 配置写入临时 `--patch` 文件，退出后自动销毁，不在 Skill 目录中留存任何 API Key 或本地凭据；同时临时启用 `@deepseek-ai/dsh-credentials-local` 读取 `~/.dsh/.credentials.yaml`。
 - **Windows UTF-8 与长文本防转义**：通过 `scripts/run_dsh.py` 将 Prompt 以 UTF-8 通过 `stdin`（`-`）管道传入，规避 Windows 下 `dsh.cmd` 在中文、多行文本、引号和 `$变量` 上的命令行转义与乱码问题。
 - **自动注入 `low` 推理挡位**：运行时为所选 Provider 的模型补充 `low: low` 映射，支持 `off` / `low` / `high` / `max` 四挡切换。

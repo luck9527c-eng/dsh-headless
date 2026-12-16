@@ -10,7 +10,7 @@ description: >-
 
 # Driving `dsh` Headless
 
-Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill's directory), which wraps `dsh --profile headless` safely on Windows/POSIX: UTF-8 `stdin` piping, `--permission-mode danger-full-access` + `--approval-policy never` by default, anti-recursion guard (`DSH_HEADLESS_ACTIVE=1`), and an ephemeral `--patch` enabling local credentials plus the user's desktop `agent-default-model` / `llm-pi-ai` provider (with `low` effort injected) without copying secrets.
+Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill's directory), which wraps `dsh --profile headless` safely on Windows/POSIX: UTF-8 `stdin` piping, `--permission-mode danger-full-access` + `--approval-policy never` by default, anti-recursion guard (`DSH_HEADLESS_ACTIVE=1`), live `stderr` diagnostics with a 30s idle heartbeat (no hard kill timeout), and an ephemeral `--patch` enabling local credentials plus the user's desktop `agent-default-model` / `llm-pi-ai` provider (with `low` effort injected) without copying secrets.
 
 ## Workflow
 
@@ -18,7 +18,7 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    Unless resuming with `--session-id`, `dsh` starts with no conversation history. Include target file paths, scope, constraints, and desired output format. Instruct `dsh` not to delegate back to `dsh-headless`.
 
 2. **Invoke `scripts/run_dsh.py` in the target workspace**
-   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues; run long tasks asynchronously via `run_command` with `NotificationTimeoutSeconds`.
+   Prefer `--prompt-file` or UTF-8 `stdin` for long/multiline prompts to avoid shell quoting issues. Run long tasks asynchronously via `run_command` (without wrapping `dsh` in a short hard timeout, especially under `--effort max`); `run_dsh.py` streams `stderr` live and emits `[dsh-headless] heartbeat: running (...)` every 30s of silence so progress stays visible in task logs.
 
    Single-shot (plain `stdout` result):
    ```powershell
@@ -42,10 +42,10 @@ Execute tasks through `scripts/run_dsh.py` (resolve path relative to this skill'
    - `--approval-policy <ask|never>`: approval behavior (default `never`).
    - `--add-dir <path>`: repeatable `--add-dir` passthrough.
    - `--json` / `--summary-json`: raw NDJSON stream or compact JSON summary (`sessionId`, `finalText`, `reason`, plus `exitCode`/`stderr` on error).
-   - `--stream-stderr`: mirror `dsh` diagnostics to `stderr` live during long runs.
+   - `--heartbeat <seconds>`: idle heartbeat interval on `stderr` (default `30`, `0` disables).
+   - `--no-stream-stderr`: buffer `dsh` diagnostics until exit instead of streaming live.
    - `--provider <id>` / `--model <id>` / `--effort <off|low|high|max>`: override desktop defaults (`DSH_HEADLESS_*` env vars also supported).
    - `--no-desktop-patch`: skip `~/.dsh/profiles/desktop/cordis.patch.yml` and run native `headless`.
-   - `--timeout <seconds>`: hard subprocess timeout (exit `124`, preserving partial output).
 
 3. **Handle results and failures**
    - Exit code `0` means normal completion; inspect `stdout` (and `reason.kind` when using `--summary-json`).

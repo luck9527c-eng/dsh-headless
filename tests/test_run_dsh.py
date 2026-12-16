@@ -129,12 +129,19 @@ class RunDshTests(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("recursive invocation blocked", stderr.getvalue())
 
+    def test_negative_heartbeat_rejected(self) -> None:
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stderr", stderr):
+            rc = run_dsh.main(["--heartbeat", "-1", "--prompt", "hello"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--heartbeat", stderr.getvalue())
+
     def test_no_desktop_patch_and_read_only_permission_flags(self) -> None:
         captured_calls: list[dict[str, object]] = []
 
-        def fake_run(**kwargs: object) -> tuple[int, str, str, bool]:
+        def fake_run(**kwargs: object) -> tuple[int, str, str]:
             captured_calls.append(kwargs)
-            return 0, '{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"done"}\n', "", False
+            return 0, '{"type":"final","sessionId":"s-1","reason":{"kind":"completed"},"text":"done"}\n', ""
 
         clean_env = {k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR}
         with (
@@ -162,17 +169,18 @@ class RunDshTests(unittest.TestCase):
         self.assertIn("read-only", cmd)
         self.assertIn("--approval-policy", cmd)
         self.assertIn("never", cmd)
+        self.assertTrue(captured_calls[0]["stream_stderr"])
+        self.assertEqual(captured_calls[0]["heartbeat_seconds"], run_dsh.DEFAULT_HEARTBEAT_SECONDS)
         self.assertEqual(captured_calls[0]["env"][run_dsh.RECURSION_ENV_VAR], "1")
         parsed = json.loads(stdout.getvalue())
         self.assertEqual(parsed["finalText"], "done")
 
     def test_summary_json_includes_error_metadata_on_nonzero_exit(self) -> None:
-        def fake_run(**kwargs: object) -> tuple[int, str, str, bool]:
+        def fake_run(**kwargs: object) -> tuple[int, str, str]:
             return (
                 1,
                 '{"type":"final","sessionId":"s-err","reason":{"kind":"error"},"text":""}\n',
                 "dsh: boom\n",
-                False,
             )
 
         clean_env = {k: v for k, v in os.environ.items() if k != run_dsh.RECURSION_ENV_VAR}
@@ -192,39 +200,47 @@ class RunDshTests(unittest.TestCase):
         self.assertEqual(parsed["sessionId"], "s-err")
         self.assertEqual(parsed["stderr"], "dsh: boom")
 
-    def test_run_subprocess_timeout_returns_124_and_preserves_partial_output(self) -> None:
+    def test_run_subprocess_emits_heartbeat_while_idle_and_completes(self) -> None:
+        now_val = [0.0]
+
         class FakePopen:
             def __init__(self, *args: object, **kwargs: object) -> None:
                 self.stdin = io.StringIO()
-                self.stdout = io.StringIO("partial out\n")
-                self.stderr = io.StringIO("partial err\n")
-                self.terminated = False
+                self.stdout = io.StringIO("done\n")
+                self.stderr = io.StringIO("init\n")
+                self.calls = 0
 
-            def wait(self, timeout: int | None = None) -> int:
-                if not self.terminated:
+            def wait(self, timeout: float | None = None) -> int:
+                self.calls += 1
+                if self.calls == 1:
+                    # Let reader threads finish draining at t=0.0 before advancing clock.
+                    import time as _real_time
+
+                    _real_time.sleep(0.02)
+                    now_val[0] = 2.0
                     raise subprocess.TimeoutExpired(cmd="dsh", timeout=timeout or 1)
                 return 0
 
-            def terminate(self) -> None:
-                self.terminated = True
-
-            def kill(self) -> None:
-                self.terminated = True
-
-        with mock.patch.object(subprocess, "Popen", FakePopen):
-            rc, out, err, timed_out = run_dsh._run_subprocess(
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(subprocess, "Popen", FakePopen),
+            mock.patch.object(run_dsh.time, "monotonic", side_effect=lambda: now_val[0]),
+            mock.patch.object(sys, "stderr", stderr_buf),
+        ):
+            rc, out, err = run_dsh._run_subprocess(
                 cmd=["dsh"],
                 prompt_text="hi",
                 cwd=".",
                 env={},
-                timeout=1,
-                stream_stderr=False,
+                stream_stderr=True,
+                heartbeat_seconds=1,
             )
 
-        self.assertEqual(rc, 124)
-        self.assertTrue(timed_out)
-        self.assertIn("partial out", out)
-        self.assertIn("partial err", err)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "done\n")
+        self.assertEqual(err, "init\n")
+        self.assertIn("[dsh-headless] heartbeat: running (2s elapsed", stderr_buf.getvalue())
+        self.assertIn("init\n", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

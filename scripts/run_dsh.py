@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run `dsh --profile headless` safely with desktop model config and UTF-8 stdin."""
+"""Run `dsh --profile headless` safely with desktop model config, UTF-8 stdin, and heartbeat."""
 
 from __future__ import annotations
 
@@ -14,12 +14,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 import yaml
 
 DEFAULT_DESKTOP_PATCH = pathlib.Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
 DEFAULT_EFFORT = "max"
+DEFAULT_HEARTBEAT_SECONDS = 30
 PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 APPROVAL_POLICIES = ("ask", "never")
 RECURSION_ENV_VAR = "DSH_HEADLESS_ACTIVE"
@@ -234,20 +236,51 @@ def parse_ndjson_summary(stdout_text: str) -> dict[str, Any]:
     }
 
 
+def _terminate_process_tree(proc: Any) -> None:
+    """Terminate dsh and any child processes cleanly on interrupt."""
+    if sys.platform == "win32" and getattr(proc, "pid", None):
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def _drain_stream(
     pipe: Any,
     chunks: list[str],
+    state: dict[str, Any],
+    state_lock: threading.Lock,
     mirror_to: Any = None,
+    stderr_lock: threading.Lock | None = None,
+    count_lines: bool = False,
 ) -> None:
-    """Read text lines from a subprocess pipe until EOF."""
+    """Read text lines from a subprocess pipe until EOF while updating activity timestamps."""
     if pipe is None:
         return
     try:
         for line in iter(pipe.readline, ""):
             chunks.append(line)
+            with state_lock:
+                state["last_activity"] = time.monotonic()
+                if count_lines and line.strip():
+                    state["stdout_lines"] += 1
             if mirror_to is not None:
-                mirror_to.write(line)
-                mirror_to.flush()
+                if stderr_lock is not None:
+                    with stderr_lock:
+                        mirror_to.write(line)
+                        mirror_to.flush()
+                else:
+                    mirror_to.write(line)
+                    mirror_to.flush()
     finally:
         pipe.close()
 
@@ -257,10 +290,10 @@ def _run_subprocess(
     prompt_text: str | None,
     cwd: str,
     env: dict[str, str],
-    timeout: int | None,
     stream_stderr: bool,
-) -> tuple[int, str, str, bool]:
-    """Run dsh subprocess with optional live stderr streaming and timeout capture."""
+    heartbeat_seconds: int,
+) -> tuple[int, str, str]:
+    """Run dsh without a hard timeout, streaming stderr and emitting periodic heartbeats."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE if prompt_text is not None else None,
@@ -275,14 +308,30 @@ def _run_subprocess(
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
+    start_time = time.monotonic()
+    state_lock = threading.Lock()
+    stderr_lock = threading.Lock()
+    state: dict[str, Any] = {
+        "last_activity": start_time,
+        "stdout_lines": 0,
+    }
+
     t_out = threading.Thread(
         target=_drain_stream,
-        args=(proc.stdout, stdout_chunks, None),
+        args=(proc.stdout, stdout_chunks, state, state_lock, None, None, True),
         daemon=True,
     )
     t_err = threading.Thread(
         target=_drain_stream,
-        args=(proc.stderr, stderr_chunks, sys.stderr if stream_stderr else None),
+        args=(
+            proc.stderr,
+            stderr_chunks,
+            state,
+            state_lock,
+            sys.stderr if stream_stderr else None,
+            stderr_lock,
+            False,
+        ),
         daemon=True,
     )
     t_out.start()
@@ -296,22 +345,41 @@ def _run_subprocess(
         except BrokenPipeError:
             pass
 
-    timed_out = False
+    last_heartbeat = start_time
     try:
-        returncode = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        returncode = 124
+        while True:
+            try:
+                poll_interval = 1.0 if heartbeat_seconds > 0 else None
+                returncode = proc.wait(timeout=poll_interval)
+                break
+            except subprocess.TimeoutExpired:
+                now = time.monotonic()
+                with state_lock:
+                    idle_for = now - state["last_activity"]
+                    events_seen = state["stdout_lines"]
+                if (
+                    heartbeat_seconds > 0
+                    and (now - last_heartbeat) >= heartbeat_seconds
+                    and idle_for >= heartbeat_seconds
+                ):
+                    elapsed = int(now - start_time)
+                    msg = f"[dsh-headless] heartbeat: running ({elapsed}s elapsed"
+                    if events_seen > 0:
+                        msg += f", {events_seen} output lines"
+                    msg += ")\n"
+                    with stderr_lock:
+                        sys.stderr.write(msg)
+                        sys.stderr.flush()
+                    last_heartbeat = now
+    except KeyboardInterrupt:
+        _terminate_process_tree(proc)
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        return 130, "".join(stdout_chunks), "".join(stderr_chunks)
 
     t_out.join(timeout=2)
     t_err.join(timeout=2)
-    return returncode, "".join(stdout_chunks), "".join(stderr_chunks), timed_out
+    return returncode, "".join(stdout_chunks), "".join(stderr_chunks)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -348,9 +416,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Approval policy passed to dsh headless (default: never).",
     )
     parser.add_argument(
-        "--stream-stderr",
+        "--no-stream-stderr",
         action="store_true",
-        help="Stream dsh stderr diagnostics live during execution.",
+        help="Buffer dsh stderr until exit instead of streaming live diagnostics.",
+    )
+    parser.add_argument(
+        "--heartbeat",
+        type=int,
+        default=DEFAULT_HEARTBEAT_SECONDS,
+        help=f"Heartbeat interval in seconds on stderr while idle (default: {DEFAULT_HEARTBEAT_SECONDS}, 0 disables).",
     )
     parser.add_argument(
         "--provider",
@@ -378,12 +452,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip desktop cordis.patch.yml extraction and run native `dsh --profile headless`.",
     )
     parser.add_argument(
-        "--timeout",
-        type=int,
-        default=None,
-        help="Optional timeout in seconds.",
-    )
-    parser.add_argument(
         "--dump-config",
         action="store_true",
         help="Run `dsh --profile headless ... --dump-config` without running a task.",
@@ -399,6 +467,10 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.heartbeat < 0:
+        print("[dsh-headless] setup error: --heartbeat must be >= 0.", file=sys.stderr)
+        return 2
 
     if os.environ.get(RECURSION_ENV_VAR) == "1":
         print(
@@ -425,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     use_json = args.json or args.summary_json
+    stream_stderr = not args.no_stream_stderr
 
     with tempfile.TemporaryDirectory(prefix="dsh-headless-") as tmp_dir:
         cmd: list[str] = [dsh_exe, "--profile", "headless"]
@@ -460,19 +533,17 @@ def main(argv: list[str] | None = None) -> int:
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env[RECURSION_ENV_VAR] = "1"
 
-        returncode, stdout_text, stderr_text, timed_out = _run_subprocess(
+        returncode, stdout_text, stderr_text = _run_subprocess(
             cmd=cmd,
             prompt_text=prompt_text,
             cwd=args.cwd,
             env=env,
-            timeout=args.timeout,
-            stream_stderr=args.stream_stderr,
+            stream_stderr=stream_stderr,
+            heartbeat_seconds=0 if args.dump_config else args.heartbeat,
         )
 
-    if not args.stream_stderr and stderr_text:
+    if not stream_stderr and stderr_text:
         print(stderr_text, file=sys.stderr, end="")
-    if timed_out:
-        print(f"\n[dsh-headless] timed out after {args.timeout}s", file=sys.stderr)
 
     if args.summary_json:
         summary = parse_ndjson_summary(stdout_text)

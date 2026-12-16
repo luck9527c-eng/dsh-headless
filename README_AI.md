@@ -55,12 +55,12 @@ Never print or copy raw API keys from `desktop/cordis.patch.yml` or `~/.dsh/.cre
    Confirm `credentials` has `disabled: false`, `agent-default-model` shows the expected `provider`/`model`/`reasoningEffort`, and `llm-pi-ai` contains only the intended provider.
 3. **Live smoke test**:
    ```bash
-   python "<skill_dir>/scripts/run_dsh.py" --summary-json --prompt "Reply with exactly OK" --timeout 60
+   python "<skill_dir>/scripts/run_dsh.py" --summary-json --prompt "Reply with exactly OK"
    ```
    Confirm exit code `0`, `finalText` is `"OK"`, and `reason.kind` is `"completed"`.
 4. **Verify `low` tier** (if needed):
    ```bash
-   python "<skill_dir>/scripts/run_dsh.py" --effort low --summary-json --prompt "Reply with exactly OK" --timeout 60
+   python "<skill_dir>/scripts/run_dsh.py" --effort low --summary-json --prompt "Reply with exactly OK"
    ```
 
 ### Step 5: Post-Setup Cleanup (Save Tokens & Keep Skill Lean)
@@ -77,5 +77,5 @@ Once Step 4 passes, clean up setup/human documentation inside `<skill_dir>` so a
 - **`reasoningEfforts.low` injection**: `_inject_low_effort` adds `low: "low"` into each model's `reasoningEfforts` dict if missing so `--effort low` never fails with `UNSUPPORTED_REASONING_EFFORT`.
 - **Permissions & approvals**: Defaults are `--permission-mode danger-full-access --approval-policy never` so headless runs never hang on interactive approval prompts (`ask`). Use `--permission-mode read-only` (kept non-interactive via `--approval-policy never`) for untrusted read-only audits.
 - **No silent provider fallback**: If the configured provider fails (network unreachable, auth error, non-zero exit), report the exact exit code and `stderr` directly to the user. Never silently switch to another provider.
-- **Long tasks & timeouts**: Pass `--stream-stderr` when live diagnostics are useful; use `--timeout <seconds>` to bound hangs (returns exit `124` and preserves partial output).
+- **No hard timeout — rely on live stderr + heartbeat**: `run_dsh.py` intentionally has no `--timeout` kill switch so long `--effort max` runs are never aborted mid-flight. It streams `dsh` `stderr` live by default and emits `[dsh-headless] heartbeat: running (...)` every 30s while idle (`--heartbeat <sec>`, `0` disables). Never wrap `run_dsh.py` in a short wall-clock kill timeout; run asynchronously and inspect task logs if checking progress.
 - **Multi-turn continuation**: Use `--summary-json` on turn 1 to capture `sessionId`, then pass `--session-id <id>` on follow-up turns. On non-zero exit with `--summary-json`, `exitCode` and `stderr` are included in the emitted JSON.

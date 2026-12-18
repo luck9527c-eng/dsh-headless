@@ -157,7 +157,7 @@ def _resolve_effort_for_model(
 
 
 def _headless_has_model_config(headless_patch_path: pathlib.Path) -> bool:
-    """Return True if the user already configured models directly in headless/cordis.patch.yml."""
+    """Return True if headless/cordis.patch.yml explicitly sets agent-default-model."""
     if not headless_patch_path.is_file():
         return False
     try:
@@ -167,7 +167,10 @@ def _headless_has_model_config(headless_patch_path: pathlib.Path) -> bool:
     if not isinstance(raw, list):
         return False
     return any(
-        isinstance(entry, dict) and entry.get("id") in ("llm-pi-ai", "agent-default-model")
+        isinstance(entry, dict)
+        and entry.get("id") == "agent-default-model"
+        and isinstance(entry.get("config"), dict)
+        and bool(entry["config"].get("provider") or entry["config"].get("model"))
         for entry in raw
     )
 
